@@ -77,7 +77,7 @@ vmssh setup legacy --user admin --host 10.0.5.20 --legacy-rsa --method type
 
 ## Install
 
-Requires: `libvirt` (`virsh`; ≥ 10.10 for `--transport vsock`), `python3` ≥ 3.9 and OpenSSH. Optional: `guestfs-tools` (`virt-customize`, for the disk method), `wl-clipboard` (`paste`), ImageMagick (PNG screenshots).
+Requires: `libvirt` (`virsh`; ≥ 10.10 for `--transport vsock`), `python3` ≥ 3.10 and OpenSSH. Optional: `guestfs-tools` (`virt-customize`, for the disk method), `wl-clipboard` (`paste`), ImageMagick (PNG screenshots).
 
 ```
 git clone https://github.com/TaylorBurke/vmssh && cd vmssh && ./install.sh
