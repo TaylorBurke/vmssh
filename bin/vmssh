@@ -1,0 +1,1215 @@
+#!/usr/bin/env python3
+"""vmssh: one command to make a libvirt VM reachable as `ssh vm-<name>`.
+
+It gets a public key into the guest without any copy/paste, adds a passt port
+forward when the VM needs one, and writes an ssh Host entry with its own key and
+its own known_hosts file. It also types text into a VM from your clipboard.
+
+Standard library only. See README.md.
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from io import StringIO
+from pathlib import Path
+
+# An empty variable counts as unset (as ${X:-default} does in the scripts).
+URI = os.environ.get("VMSSH_URI") or "qemu:///session"
+HOME = Path.home()
+SSH_DIR = Path(os.environ.get("VMSSH_SSH_DIR") or HOME / ".ssh" / "vmssh")
+HOSTS_DIR = SSH_DIR / "hosts"
+STATE_DIR = Path(os.environ.get("VMSSH_STATE_DIR") or Path(
+    os.environ.get("XDG_STATE_HOME") or HOME / ".local" / "state") / "vmssh")
+LOG = STATE_DIR / "audit.log"
+PORT_BASE = 2222
+MAX_TYPE = 4096
+AGENT_CHANNEL = "org.qemu.guest_agent.0"
+SSH_PROXY_CANDIDATES = ("/usr/lib/libvirt/libvirt-ssh-proxy",
+                        "/usr/libexec/libvirt-ssh-proxy",
+                        "/usr/lib64/libvirt/libvirt-ssh-proxy")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+HOST_RE = re.compile(r"^[A-Za-z0-9.:%-]{1,253}$")  # hostname, IPv4 or IPv6
+PUBKEY_RE = re.compile(
+    r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)"
+    r"|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)"
+    r" ([A-Za-z0-9+/]+={0,3})(?: (.*))?$")
+SAFE_COMMENT_RE = re.compile(r"^[A-Za-z0-9@._+:=-]{1,64}$")
+
+
+class VmsshError(Exception):
+    pass
+
+
+def die(msg):
+    raise VmsshError(msg)
+
+
+def say(msg=""):
+    print(msg, flush=True)
+
+
+# ---------------------------------------------------------------- keymap (US)
+
+_UNSHIFTED = {c: "KEY_" + c.upper() for c in "abcdefghijklmnopqrstuvwxyz"}
+_UNSHIFTED.update({str(d): f"KEY_{d}" for d in range(10)})
+_UNSHIFTED.update({
+    " ": "KEY_SPACE", "-": "KEY_MINUS", "=": "KEY_EQUAL",
+    "[": "KEY_LEFTBRACE", "]": "KEY_RIGHTBRACE", "\\": "KEY_BACKSLASH",
+    ";": "KEY_SEMICOLON", "'": "KEY_APOSTROPHE", "`": "KEY_GRAVE",
+    ",": "KEY_COMMA", ".": "KEY_DOT", "/": "KEY_SLASH",
+    "\t": "KEY_TAB", "\n": "KEY_ENTER",
+})
+_SHIFTED = {c.upper(): "KEY_" + c.upper() for c in "abcdefghijklmnopqrstuvwxyz"}
+_SHIFTED.update({
+    "!": "KEY_1", "@": "KEY_2", "#": "KEY_3", "$": "KEY_4", "%": "KEY_5",
+    "^": "KEY_6", "&": "KEY_7", "*": "KEY_8", "(": "KEY_9", ")": "KEY_0",
+    "_": "KEY_MINUS", "+": "KEY_EQUAL", "{": "KEY_LEFTBRACE",
+    "}": "KEY_RIGHTBRACE", "|": "KEY_BACKSLASH", ":": "KEY_SEMICOLON",
+    '"': "KEY_APOSTROPHE", "~": "KEY_GRAVE", "<": "KEY_COMMA",
+    ">": "KEY_DOT", "?": "KEY_SLASH",
+})
+
+
+def keystrokes(text):
+    """Text -> list of chords (each chord is a list of linux keycode names)."""
+    chords = []
+    for i, ch in enumerate(text):
+        if ch in _UNSHIFTED:
+            chords.append([_UNSHIFTED[ch]])
+        elif ch in _SHIFTED:
+            chords.append(["KEY_LEFTSHIFT", _SHIFTED[ch]])
+        else:
+            die(f"cannot type character {ch!r} at position {i}: only printable "
+                "US-keyboard ASCII, tab and newline are supported")
+    return chords
+
+
+def send_text(vm, text, holdtime=20, gap=0.03):
+    """Type text into the VM's keyboard: one `send-key` per chord (all keys in
+    one call are pressed together), fed to one virsh shell process.
+
+    send-key returns before QEMU releases the keys (the release runs on a
+    timer), so each chord is paced: unpaced chords overlap and leave Shift
+    held in the guest. A lone Shift tap before and after clears any stuck
+    modifier."""
+    chords = [["KEY_LEFTSHIFT"]] + keystrokes(text) + [["KEY_LEFTSHIFT"]]
+    # stderr goes to a file, not a pipe: if every send-key fails, a full
+    # pipe would block virsh and then our writes.
+    with tempfile.TemporaryFile(mode="w+") as errf:
+        p = subprocess.Popen(["virsh", "-q", "-c", URI], stdin=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL, stderr=errf, text=True)
+        try:
+            try:
+                for chord in chords:
+                    if p.poll() is not None:
+                        break  # virsh gave up; its errors are in errf
+                    p.stdin.write(f"send-key --domain {vm} --codeset linux "
+                                  f"--holdtime {holdtime} {' '.join(chord)}\n")
+                    p.stdin.flush()
+                    time.sleep(holdtime / 1000 + gap)
+            except BrokenPipeError:
+                pass
+            try:
+                p.stdin.close()
+            except BrokenPipeError:
+                pass
+            rc = p.wait(timeout=30)
+        except BaseException:
+            p.kill()
+            p.wait()
+            raise
+        errf.seek(0)
+        err = errf.read()
+    if rc != 0 or "error" in err.lower():
+        lines = err.strip().splitlines()
+        more = f" (+{len(lines) - 3} more lines)" if len(lines) > 3 else ""
+        die("virsh send-key failed: " + "\n".join(lines[:3]) + more)
+
+
+# ---------------------------------------------------------------- domain XML
+
+def _register_namespaces(xml):
+    for _event, (prefix, uri) in ET.iterparse(StringIO(xml), events=["start-ns"]):
+        ET.register_namespace(prefix, uri)
+
+
+def parse_xml(xml):
+    _register_namespaces(xml)
+    return ET.fromstring(xml)
+
+
+def dump(root):
+    return ET.tostring(root, encoding="unicode")
+
+
+def user_ifaces(root):
+    return [i for i in root.findall("./devices/interface") if i.get("type") == "user"]
+
+
+def has_passt(iface):
+    b = iface.find("backend")
+    return b is not None and b.get("type") == "passt"
+
+
+def forwards(root):
+    """[(host_port, guest_port, address)] for every passt TCP port forward."""
+    out = []
+    for iface in user_ifaces(root):
+        for pf in iface.findall("portForward"):
+            if pf.get("proto", "tcp") != "tcp":
+                continue
+            for rng in pf.findall("range"):
+                start = int(rng.get("start"))
+                guest = int(rng.get("to", start))
+                out.append((start, guest, pf.get("address")))
+    return out
+
+
+def ssh_forward(root, guest_port=22):
+    """(host_port, address to connect to) of an existing forward, or None."""
+    for host, guest, addr in forwards(root):
+        if guest == guest_port:
+            if addr in ("::", "[::]"):
+                return host, "::1"
+            return host, "127.0.0.1" if not addr or addr == "0.0.0.0" else addr
+    return None
+
+
+def add_forward(xml, host_port, guest_port=22, allow_add_passt=False):
+    """Return (new_xml, changes). changes says what was added, for undo."""
+    root = parse_xml(xml)
+    ifaces = user_ifaces(root)
+    if not ifaces:
+        die("this VM has no user-mode (passt) network interface, so there is "
+            "nothing to forward a port on. If the host can reach the guest "
+            "directly (a bridge with a host address), use --host <guest-ip>.")
+    iface = next((i for i in ifaces if has_passt(i)), ifaces[0])
+    changes = {"forward": host_port, "passt_added": False}
+    if not has_passt(iface):
+        if not allow_add_passt:
+            die("the VM's user-mode NIC uses the old SLIRP backend, which "
+                "libvirt cannot port-forward. Re-run with --passt to switch "
+                "that NIC to passt. It is still user-mode NAT through the "
+                "host, but the guest sees the host's address and gateway "
+                "instead of 10.0.2.x. Takes effect next boot.")
+        b = iface.find("backend")
+        changes["passt_prev_backend"] = None if b is None else dict(b.attrib)
+        if b is None:
+            b = ET.SubElement(iface, "backend")
+        b.attrib.clear()
+        b.set("type", "passt")
+        changes["passt_added"] = True
+    pf = ET.SubElement(iface, "portForward", {"proto": "tcp", "address": "127.0.0.1"})
+    ET.SubElement(pf, "range", {"start": str(host_port), "to": str(guest_port)})
+    return dump(root), changes
+
+
+def remove_forward(xml, host_port, remove_passt=False, prev_backend=None):
+    """Drop our forward. With remove_passt, put back the backend of the NIC
+    that carried it (and only that NIC) if no other forward is left on it."""
+    root = parse_xml(xml)
+    for iface in user_ifaces(root):
+        ours = False
+        for pf in list(iface.findall("portForward")):
+            for rng in list(pf.findall("range")):
+                if int(rng.get("start")) == host_port:
+                    pf.remove(rng)
+                    ours = True
+            if not pf.findall("range"):
+                iface.remove(pf)
+        if ours and remove_passt and has_passt(iface) and not iface.findall("portForward"):
+            b = iface.find("backend")
+            if prev_backend is not None:
+                b.attrib.clear()
+                b.attrib.update(prev_backend)
+            else:
+                iface.remove(b)
+    return dump(root)
+
+
+def has_agent_channel(root):
+    return any(t.get("name") == AGENT_CHANNEL
+               for t in root.findall("./devices/channel/target"))
+
+
+def add_agent_channel(xml):
+    root = parse_xml(xml)
+    if has_agent_channel(root):
+        return xml, False
+    ch = ET.SubElement(root.find("devices"), "channel", {"type": "unix"})
+    ET.SubElement(ch, "target", {"type": "virtio", "name": AGENT_CHANNEL})
+    return dump(root), True
+
+
+def remove_agent_channel(xml):
+    root = parse_xml(xml)
+    devices = root.find("devices")
+    for ch in list(devices.findall("channel")):
+        t = ch.find("target")
+        if t is not None and t.get("name") == AGENT_CHANNEL:
+            devices.remove(ch)
+    return dump(root)
+
+
+def has_vsock(root):
+    return root.find("./devices/vsock") is not None
+
+
+def add_vsock(xml):
+    root = parse_xml(xml)
+    if has_vsock(root):
+        return xml, False
+    v = ET.SubElement(root.find("devices"), "vsock", {"model": "virtio"})
+    ET.SubElement(v, "cid", {"auto": "yes"})
+    return dump(root), True
+
+
+def remove_vsock(xml):
+    root = parse_xml(xml)
+    devices = root.find("devices")
+    for v in list(devices.findall("vsock")):
+        devices.remove(v)
+    return dump(root)
+
+
+def disk_sources(root):
+    return [s.get("file") for d in root.findall("./devices/disk")
+            if d.get("device") == "disk"
+            for s in [d.find("source")] if s is not None and s.get("file")]
+
+
+def has_empty_backingstore(root):
+    for d in root.findall("./devices/disk"):
+        bs = d.find("backingStore")
+        if bs is not None and len(bs) == 0 and not bs.attrib:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------- libvirt
+
+def virsh(*args, check=True, input=None, timeout=60):
+    r = subprocess.run(["virsh", "-q", "-c", URI, *args], capture_output=True,
+                       text=True, input=input, timeout=timeout)
+    if check and r.returncode != 0:
+        die(f"virsh {' '.join(args[:2])} failed: {r.stderr.strip()}")
+    return r
+
+
+def all_domains():
+    return [n for n in virsh("list", "--all", "--name").stdout.split() if n]
+
+
+def domstate(vm):
+    return virsh("domstate", vm).stdout.strip()
+
+
+def inactive_xml(vm):
+    return virsh("dumpxml", "--inactive", vm).stdout
+
+
+def define_xml(vm, new_xml, why):
+    """Back up the current inactive XML, then define the new one."""
+    backups = STATE_DIR / "backups"
+    backups.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup = backups / f"{vm}-{stamp}.xml"
+    backup.write_text(inactive_xml(vm))
+    with tempfile.NamedTemporaryFile("w", suffix=".xml", delete=False) as f:
+        f.write(new_xml)
+        tmp = f.name
+    try:
+        virsh("define", tmp)
+    finally:
+        os.unlink(tmp)
+    if has_empty_backingstore(parse_xml(inactive_xml(vm))):
+        say(f"WARNING: {vm} now has an empty <backingStore/>, which hides an "
+            f"overlay's base. Restore from {backup} if the guest boots a blank disk.")
+    log("define", vm, why=why, backup=str(backup))
+    return backup
+
+
+def agent_ok(vm):
+    r = virsh("qemu-agent-command", vm, '{"execute":"guest-ping"}',
+              "--timeout", "3", check=False)
+    return r.returncode == 0
+
+
+def agent_exec(vm, shell_cmd, wait=30):
+    """Run a shell command as root in the guest via the agent. Returns (rc, out)."""
+    req = {"execute": "guest-exec", "arguments": {
+        "path": "/bin/sh", "arg": ["-c", shell_cmd], "capture-output": True}}
+    r = virsh("qemu-agent-command", vm, json.dumps(req), check=False)
+    if r.returncode != 0:
+        return None, r.stderr.strip()
+    pid = json.loads(r.stdout)["return"]["pid"]
+    for _ in range(wait * 2):
+        s = virsh("qemu-agent-command", vm, json.dumps(
+            {"execute": "guest-exec-status", "arguments": {"pid": pid}}), check=False)
+        if s.returncode == 0:
+            ret = json.loads(s.stdout)["return"]
+            if ret.get("exited"):
+                import base64
+                out = base64.b64decode(ret.get("out-data", "")).decode(errors="replace")
+                err = base64.b64decode(ret.get("err-data", "")).decode(errors="replace")
+                return ret.get("exitcode"), (out + err).strip()
+        time.sleep(0.5)
+    return None, "timed out"
+
+
+def used_ports(exclude_vm=None):
+    used = set()
+    for d in all_domains():
+        if d == exclude_vm:
+            continue
+        try:
+            used.update(h for h, _g, _a in forwards(parse_xml(inactive_xml(d))))
+        except VmsshError:
+            pass
+    return used
+
+
+def port_free(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def pick_port(used, is_free=port_free, base=PORT_BASE):
+    for p in range(base, base + 1000):
+        if p not in used and is_free(p):
+            return p
+    die("no free host port found")
+
+
+# ---------------------------------------------------------------- files
+
+def log(action, vm, **detail):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    entry = {"ts": datetime.datetime.now().isoformat(timespec="seconds"),
+             "action": action, "vm": vm, **detail}
+    with open(LOG, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def state_path(vm):
+    return STATE_DIR / f"{vm}.json"
+
+
+def load_state(vm):
+    p = state_path(vm)
+    return json.loads(p.read_text()) if p.exists() else None
+
+
+def save_state(vm, st):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    state_path(vm).write_text(json.dumps(st, indent=2) + "\n")
+
+
+def host_alias(vm):
+    return f"vm-{vm}"
+
+
+def host_conf_path(vm):
+    return HOSTS_DIR / f"{vm}.conf"
+
+
+def known_hosts_path(vm):
+    return SSH_DIR / f"{vm}.known_hosts"
+
+
+def ssh_proxy_path():
+    return next((p for p in SSH_PROXY_CANDIDATES if os.access(p, os.X_OK)), None)
+
+
+def proxy_hostname(vm, uri=None):
+    """libvirt-ssh-proxy's name for a domain: qemu:session/<vm> or qemu:system/<vm>."""
+    uri = uri or URI
+    if uri == "qemu:///session":
+        return f"qemu:session/{vm}"
+    if uri == "qemu:///system":
+        return f"qemu:system/{vm}"
+    die(f"--transport vsock supports qemu:///session and qemu:///system, not {uri}")
+
+
+def conf_path(p):
+    """A path as an ssh_config value: quoted, with % (ssh's token char) doubled."""
+    p = str(p)
+    if any(c in p for c in ('"', "\\", "\n", "${")):
+        die(f"unsupported character in path {p!r}")
+    return '"' + p.replace("%", "%%") + '"'
+
+
+def render_host_conf(vm, host, port, user, identity, legacy=False, proxy=None):
+    lines = [
+        f"# Managed by vmssh. `vmssh remove {vm}` deletes this file.",
+        f"Host {host_alias(vm)}",
+        f"    HostName {host}",
+        f"    Port {port}",
+    ]
+    if proxy:  # vsock through libvirt's ssh proxy; no network path involved
+        lines += [
+            f"    ProxyCommand {proxy} %h %p",
+            "    ProxyUseFdpass yes",
+            "    CheckHostIP no",
+        ]
+    lines += [
+        f"    User {user}",
+        f"    IdentityFile {conf_path(identity)}",
+        "    IdentitiesOnly yes",
+        f"    UserKnownHostsFile {conf_path(known_hosts_path(vm))}",
+        "    StrictHostKeyChecking accept-new",
+        "    ConnectTimeout 10",
+    ]
+    if legacy:
+        lines += [
+            "    HostKeyAlgorithms +ssh-rsa",
+            "    PubkeyAcceptedAlgorithms +ssh-rsa",
+            "    KexAlgorithms +diffie-hellman-group14-sha1,diffie-hellman-group1-sha1",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def write_private(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+
+
+def ensure_key(vm, legacy):
+    SSH_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(SSH_DIR, 0o700)
+    key = SSH_DIR / vm
+    if not key.exists():
+        kind = ["-t", "rsa", "-b", "3072"] if legacy else ["-t", "ed25519"]
+        subprocess.run(["ssh-keygen", "-q", *kind, "-N", "", "-C", f"vmssh-{vm}",
+                        "-f", str(key)], check=True)
+        log("keygen", vm, key=str(key), type="rsa" if legacy else "ed25519")
+    return key
+
+
+def ssh_test(vm, timeout=5):
+    conf = host_conf_path(vm)
+    r = subprocess.run(["ssh", "-F", str(conf), "-o", "BatchMode=yes",
+                        "-o", f"ConnectTimeout={timeout}", host_alias(vm), "true"],
+                       capture_output=True, text=True, timeout=timeout + 15)
+    return r.returncode == 0, r.stderr.strip()
+
+
+def countdown(msg, yes, seconds=5):
+    say(msg)
+    if yes:
+        return
+    if not sys.stdin.isatty():
+        die("refusing to type into the VM without a terminal to confirm in; "
+            "pass --yes once the guest is ready")
+    for s in range(seconds, 0, -1):
+        print(f"  typing in {s}...  (Ctrl+C to cancel)", end="\r", flush=True)
+        time.sleep(1)
+    print(" " * 40, end="\r")
+
+
+# ---------------------------------------------------------------- guest snippets
+
+
+OFFLINE_SSHD_CHECK = r"""
+for p in /usr/sbin/sshd /usr/bin/sshd /sbin/sshd; do [ -x "$p" ] && exit 0; done
+echo "vmssh: no ssh server is installed in the guest" >&2; exit 3
+"""
+
+OFFLINE_SSHD = r"""
+if command -v systemctl >/dev/null 2>&1; then
+  for u in sshd ssh; do
+    for d in /usr/lib/systemd/system /lib/systemd/system /etc/systemd/system; do
+      if [ -e "$d/$u.service" ]; then systemctl enable "$u.service"; exit 0; fi
+    done
+  done
+  echo "vmssh: no ssh server is installed in the guest" >&2; exit 3
+elif [ -e /etc/init.d/ssh ] || [ -e /etc/init.d/sshd ]; then
+  exit 0
+else
+  echo "vmssh: no ssh server is installed in the guest" >&2; exit 3
+fi
+"""
+
+NO_SERVER_MSG = "vmssh: no ssh server is installed (install openssh)"
+
+
+def live_sshd(guest_port=22, sudo=""):
+    """Shell that enables the ssh server and, when ufw is active (Omarchy
+    turns it on with "deny incoming"), opens the ssh port. `sudo` is "sudo "
+    when typed as the user (the password is asked once, up front, and sudo's
+    own errors stay visible), "" when run as root through the agent."""
+    s = sudo
+    auth = "sudo -v && " if sudo else ""
+    return (f"{auth}u=$(for x in sshd ssh; do systemctl cat $x.service >/dev/null 2>&1 "
+            "&& { echo $x; break; }; done; true) "
+            f"&& {{ [ -n \"$u\" ] || {{ echo '{NO_SERVER_MSG}'; false; }}; }} "
+            f"&& {s}systemctl enable --now $u.service "
+            "&& { ! command -v ufw >/dev/null "
+            f"|| ! {s}ufw status | grep -q 'Status: active' "
+            f"|| {s}ufw allow {guest_port}/tcp comment vmssh; }}")
+
+
+# vsock transport: systemd's own ssh generator (>= 256) races the vsock
+# module on some guests (Debian 13: "Failed to query local AF_VSOCK CID"), so
+# vmssh installs a plain socket-activated sshd on vsock instead. It stays out
+# of the way when the generator did bind the port.
+VSOCK_UNIT_DIR = "/etc/systemd/system"
+VSOCK_SOCKET = "vmssh-vsock.socket"
+
+
+def vsock_units(guest_port=22):
+    port = int(guest_port)
+    sock = ["[Unit]", "Description=vmssh: OpenSSH over vsock",
+            "ConditionPathExists=!/run/systemd/generator/sshd-vsock.socket",
+            "[Socket]", f"ListenStream=vsock::{port}", "Accept=yes",
+            "[Install]", "WantedBy=sockets.target"]
+    svc = ["[Service]", "ExecStartPre=-/usr/bin/ssh-keygen -A",
+           "ExecStart=-/usr/sbin/sshd -i", "StandardInput=socket"]
+    return {VSOCK_SOCKET: sock, "vmssh-vsock@.service": svc}
+
+
+def vsock_units_sh(guest_port=22, sudo=""):
+    """Shell that installs and enables the vsock sshd units. `sudo` as in
+    live_sshd. Works offline too (virt-customize): `systemctl enable` only
+    makes symlinks there, and the start is allowed to fail (no vsock device
+    until the next cold boot)."""
+    s = sudo
+    parts = [f"{{ [ -x /usr/sbin/sshd ] || {{ echo '{NO_SERVER_MSG}' >&2; false; }}; }}"]
+    for name, lines in vsock_units(guest_port).items():
+        assert not any("'" in ln for ln in lines)
+        quoted = " ".join(f"'{ln}'" for ln in lines)
+        parts.append(f"printf '%s\\n' {quoted} | {s}tee {VSOCK_UNIT_DIR}/{name} >/dev/null")
+    parts.append(f"{s}systemctl enable {VSOCK_SOCKET}")
+    parts.append(f"{{ {s}systemctl start {VSOCK_SOCKET} 2>/dev/null || true; }}")
+    return ("sudo -v && " if sudo else "") + " && ".join(parts)
+
+
+def safe_pubkey_line(text):
+    """Return a normalised OpenSSH public key line that is safe to put inside
+    single quotes in a typed shell command. A comment with any character
+    outside a small safe set is replaced, never passed through."""
+    lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+    if len(lines) != 1:
+        die("the public key file must contain exactly one key")
+    m = PUBKEY_RE.match(lines[0])
+    if not m:
+        die("that is not an OpenSSH public key (ssh-ed25519, ssh-rsa, ecdsa-sha2-*, sk-*)")
+    kind, b64, comment = m.groups()
+    if comment and not SAFE_COMMENT_RE.match(comment):
+        comment = "vmssh"
+    return f"{kind} {b64}" + (f" {comment}" if comment else "")
+
+
+def type_line(pubkey, enable_sshd, guest_port=22, vsock=False):
+    # Leading space keeps it out of bash history where HISTCONTROL allows.
+    # The key is only appended if that exact line is not there yet.
+    pubkey = safe_pubkey_line(pubkey)
+    guest_port = int(guest_port)
+    line = (" mkdir -p ~/.ssh && chmod 700 ~/.ssh && "
+            f"{{ grep -qxF '{pubkey}' ~/.ssh/authorized_keys 2>/dev/null "
+            "|| { f=~/.ssh/authorized_keys; [ ! -s \"$f\" ] || [ -z \"$(tail -c1 \"$f\")\" ] "
+            "|| echo >> \"$f\"; "
+            f"echo '{pubkey}' >> \"$f\"; }}; }} && "
+            "chmod 600 ~/.ssh/authorized_keys")
+    if vsock:
+        line += " && " + vsock_units_sh(guest_port, sudo="sudo ")
+    elif enable_sshd:
+        line += " && " + live_sshd(guest_port, sudo="sudo ")
+    line += " && echo vmssh-key-ok\n"
+    return line
+
+
+# ---------------------------------------------------------------- inject methods
+
+def inject_disk(vm, user, pub, root, enable_sshd=True, vsock_port=None):
+    if domstate(vm) != "shut off":
+        die(f"{vm} must be shut off to edit its disk (it is {domstate(vm)}).")
+    disks = disk_sources(root)
+    if not disks:
+        die(f"{vm} has no file-backed disk to edit")
+    for d in all_domains():
+        if d == vm or domstate(d) == "shut off":
+            continue
+        if set(disk_sources(parse_xml(inactive_xml(d)))) & set(disks):
+            die(f"refusing: running domain {d} uses the same disk file")
+    for disk in disks:
+        r = subprocess.run(["qemu-img", "info", "-U", "--backing-chain", disk],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            die(f"cannot read {disk} or its backing chain (is the drive "
+                f"mounted?): {r.stderr.strip()}")
+    env = dict(os.environ)
+    env.setdefault("LIBGUESTFS_BACKEND", "direct")
+    say(f"Editing {vm}'s disk offline with virt-customize (takes ~30 s)...")
+    # Operations run in command-line order: the sshd check goes first so a
+    # guest without an ssh server is left untouched.
+    rc, err = run_streaming_stderr(
+        ["virt-customize", "-q", "-c", URI, "-d", vm, "--no-network",
+         "--run-command", (vsock_units_sh(vsock_port) if vsock_port is not None
+                           else OFFLINE_SSHD if enable_sshd else OFFLINE_SSHD_CHECK),
+         "--ssh-inject", f"{user}:file:{pub}"], env)
+    if rc != 0:
+        if "vmssh: no ssh server is installed" in err:
+            die(f"{vm} has no ssh server installed, so nothing was changed. "
+                "Boot it, install openssh, then re-run setup.")
+        if "does not exist" in err.lower() or "no such user" in err.lower():
+            die(f"user {user!r} does not exist in the guest (use --user)")
+        if re.search(r"luks|encrypt|passphrase|crypto_luks", err, re.I) or not sys.stdin.isatty():
+            die("virt-customize failed. If the guest disk is encrypted (Omarchy "
+                "guests are), run this same vmssh command yourself in a terminal "
+                "so virt-customize can ask for the passphrase, or boot the VM, "
+                "log in, and use --method type.")
+        die("virt-customize failed (see its error above)")
+    log("inject", vm, method="disk", user=user, vsock=vsock_port is not None)
+
+
+def run_streaming_stderr(cmd, env):
+    """Run cmd, echoing its stderr live (so a passphrase prompt still shows)
+    while keeping a copy to inspect. stdin/stdout stay on the terminal."""
+    p = subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE)
+    chunks = []
+    while True:
+        b = os.read(p.stderr.fileno(), 1024)
+        if not b:
+            break
+        chunks.append(b)
+        sys.stderr.buffer.write(b)
+        sys.stderr.flush()
+    return p.wait(), b"".join(chunks).decode(errors="replace")
+
+
+def inject_agent(vm, user, pub, guest_port=22, vsock=False):
+    if not agent_ok(vm):
+        die(f"the guest agent in {vm} is not answering (no agent channel, or "
+            "qemu-guest-agent not running in the guest)")
+    virsh("set-user-sshkeys", vm, user, "--file", str(pub))
+    script = vsock_units_sh(guest_port) if vsock else live_sshd(guest_port)
+    rc, out = agent_exec(vm, script)
+    if rc != 0:
+        what = "install the vsock sshd units" if vsock else "enable sshd"
+        say(f"note: could not {what} through the agent ({out}); the key is installed")
+    log("inject", vm, method="agent", user=user, vsock=vsock)
+
+
+def inject_type(vm, user, pub, enable_sshd, yes, guest_port=22, vsock=False):
+    if domstate(vm) != "running":
+        die(f"{vm} must be running, logged in as {user}, with a terminal at a "
+            "shell prompt, to type into it")
+    line = type_line(Path(pub).read_text().strip(), enable_sshd, guest_port, vsock)
+    msg = (f"About to type the key into {vm}'s keyboard ({len(line)} keystrokes).\n"
+           f"Inside the VM, a terminal logged in as {user} must be focused at a "
+           f"shell prompt (check with `vmssh shot {vm}`). Guest keyboard layout must be US.")
+    if vsock:
+        msg += ("\nRight after typing, sudo asks for the guest password once "
+                f"(to install the vsock sshd units in {VSOCK_UNIT_DIR}): type it "
+                "in the VM window.")
+    elif enable_sshd:
+        msg += ("\nRight after typing, sudo asks for the guest password once "
+                "(to enable sshd and open the port if ufw is active): type it in "
+                "the VM window.")
+    countdown(msg, yes)
+    send_text(vm, line)
+    time.sleep(3)  # let the guest finish the command before any restart
+    log("inject", vm, method="type", user=user, enable_sshd=enable_sshd, vsock=vsock)
+
+
+# ---------------------------------------------------------------- commands
+
+def check_name(vm):
+    if not NAME_RE.match(vm):
+        die(f"unsupported VM name {vm!r}")
+    if vm not in all_domains():
+        die(f"no domain named {vm!r} on {URI}")
+
+
+def restart(vm, wait=120):
+    say(f"Shutting {vm} down gracefully...")
+    virsh("shutdown", vm)
+    for _ in range(wait):
+        if domstate(vm) == "shut off":
+            break
+        time.sleep(1)
+    else:
+        die(f"{vm} did not shut down within {wait}s; not forcing it. "
+            "Shut it down yourself, then start it.")
+    virsh("start", vm)
+    say(f"Started {vm}.")
+
+
+def wait_for_ssh(vm, seconds):
+    deadline = time.time() + seconds
+    err = ""
+    while True:
+        ok, err = ssh_test(vm)
+        if ok or time.time() >= deadline:
+            return ok, err
+        time.sleep(3)
+
+
+def cmd_setup(a):
+    vm = a.vm
+    check_name(vm)
+    user = a.user or os.environ.get("USER", "root")
+    if not USER_RE.match(user):
+        die(f"unsupported guest user name {user!r}")
+    if a.method == "adopt" and not a.key:
+        die("--method adopt needs --key <existing private key>")
+    xml = inactive_xml(vm)
+    root = parse_xml(xml)
+    prev = load_state(vm) or {}
+    if prev.get("uri", URI) != URI:
+        die(f"{vm} was set up on {prev['uri']}; run with VMSSH_URI={prev['uri']}, "
+            "or `vmssh remove` it there first")
+    st = {"vm": vm, "uri": URI, "user": user, "legacy": a.legacy_rsa,
+          "created": prev.get("created") or datetime.datetime.now().isoformat(timespec="seconds"),
+          "forward_added": prev.get("forward_added"),
+          "passt_added": prev.get("passt_added", False),
+          "passt_prev_backend": prev.get("passt_prev_backend"),
+          "vsock_units": prev.get("vsock_units", False),
+          "agent_channel_added": prev.get("agent_channel_added", False),
+          "vsock_added": prev.get("vsock_added", False),
+          "transport": a.transport}
+
+    # 1. endpoint
+    pending_xml, changes = None, {}
+    proxy = None
+    if a.transport == "vsock":
+        if a.host:
+            die("--host and --transport vsock do not mix")
+        proxy = ssh_proxy_path()
+        if not proxy:
+            die("libvirt-ssh-proxy not found (it ships with libvirt >= 10.10); "
+                "use --transport port")
+        new, added = add_vsock(xml)
+        if added:
+            pending_xml = new
+            changes["vsock"] = True
+            st["vsock_added"] = True
+        st.update(host=proxy_hostname(vm), port=a.guest_port)
+        if a.enable_sshd:
+            say("note: --enable-sshd is ignored with vsock: vmssh installs a "
+                "socket-activated sshd on vsock instead, and opens no network port.")
+            a.enable_sshd = False
+    elif a.host:
+        if not HOST_RE.match(a.host):
+            die(f"unsupported --host value {a.host!r}")
+        st.update(host=a.host, port=a.guest_port)
+    else:
+        found = ssh_forward(root, a.guest_port)
+        addr = "127.0.0.1"
+        if found:
+            port, addr = found
+            if a.port and a.port != port:
+                die(f"{vm} already forwards host port {port} to guest port "
+                    f"{a.guest_port}; drop --port, or remove that forward first")
+            if not HOST_RE.match(addr):
+                die(f"unsupported forward address {addr!r} in {vm}'s XML")
+        else:
+            port = a.port or pick_port(used_ports(exclude_vm=vm))
+            if a.port and (a.port in used_ports(exclude_vm=vm) or not port_free(a.port)):
+                die(f"host port {a.port} is already in use")
+            pending_xml, changes = add_forward(xml, port, a.guest_port, a.passt)
+            st["forward_added"] = port
+            if changes["passt_added"]:
+                st["passt_added"] = True
+                st["passt_prev_backend"] = changes["passt_prev_backend"]
+        st.update(host=addr, port=port)
+    if a.add_agent_channel:
+        new, added = add_agent_channel(pending_xml or xml)
+        if added:
+            pending_xml = new
+            st["agent_channel_added"] = True
+
+    # 2. key
+    if a.key:
+        key = Path(a.key).expanduser().resolve()
+        if re.search(r'[\s"\'\\]', str(key)):
+            die("the --key path must not contain spaces, quotes or backslashes")
+        if not key.exists():
+            die(f"{key} does not exist")
+        st["adopted_key"] = True
+        new_key = False
+    else:
+        new_key = not (SSH_DIR / vm).exists()
+        key = ensure_key(vm, a.legacy_rsa)
+        st["adopted_key"] = False
+    pub = Path(str(key) + ".pub")
+    st["identity"] = str(key)
+
+    # 3. inject
+    method = a.method
+    state = domstate(vm)
+    if method == "auto":
+        if state == "shut off":
+            method = "disk"
+        elif state == "running" and agent_ok(vm):
+            method = "agent"
+        else:
+            die(f"{vm} is {state} and has no guest agent. Either shut it down "
+                "(the disk method needs it off, and an unencrypted disk), or log "
+                "in, focus a terminal inside it, and re-run with --method type.")
+    if method != "adopt" and not pub.exists():
+        die(f"public key {pub} not found")
+    try:
+        vsock = a.transport == "vsock"
+        if method == "disk":
+            inject_disk(vm, user, pub, root, vsock_port=a.guest_port if vsock else None)
+        elif method == "agent":
+            inject_agent(vm, user, pub, a.guest_port, vsock)
+        elif method == "type":
+            inject_type(vm, user, pub, a.enable_sshd, a.yes, a.guest_port, vsock)
+    except (VmsshError, KeyboardInterrupt):
+        if new_key and not prev:  # don't leave an orphan key from a failed first setup
+            for p in (key, pub):
+                if p.exists():
+                    p.unlink()
+        raise
+    st["method"] = method
+
+    # 4. XML, host entry, state
+    if pending_xml:
+        define_xml(vm, pending_xml, why=f"setup: {changes or 'agent channel'}")
+        if changes.get("passt_added"):
+            say(f"Switched {vm}'s user-mode NIC to passt.")
+        if "forward" in changes:
+            say(f"Added port forward 127.0.0.1:{st['port']} -> guest :{a.guest_port}.")
+    if changes.get("vsock"):
+        say(f"Added a vsock device to {vm}.")
+    if a.transport == "vsock" and method != "adopt":
+        st["vsock_units"] = True
+    write_private(host_conf_path(vm), render_host_conf(
+        vm, st["host"], st["port"], user, key, a.legacy_rsa, proxy))
+    kh = known_hosts_path(vm)
+    if kh.exists():
+        kh.unlink()  # a new or reset VM has a new host key
+    save_state(vm, st)
+    log("setup", vm, method=method, host=st["host"], port=st["port"], user=user)
+    say(f"Host entry written: ssh {host_alias(vm)}")
+
+    # 5. restart / test
+    state = domstate(vm)
+    if pending_xml and state == "running":
+        typed_sudo = method == "type" and (a.enable_sshd or a.transport == "vsock")
+        if a.restart and typed_sudo:
+            # A shutdown now would kill the guest's sudo prompt; only the
+            # human at the VM sees when the typed command has finished.
+            if sys.stdin.isatty():
+                input(f"Type the sudo password in {vm} if it asks. When the VM "
+                      "prints vmssh-key-ok, press Enter here to restart it... ")
+            else:
+                say(f"Not restarting {vm}: vmssh cannot see when sudo finishes in "
+                    "the guest. Once the VM prints vmssh-key-ok, run "
+                    f"`vmssh restart {vm}`.")
+                return 0
+        if a.restart:
+            restart(vm)
+        else:
+            say(f"The network change takes effect on {vm}'s next cold boot "
+                "(a reboot inside the guest is not enough). Run "
+                f"`vmssh restart {vm}` (graceful shutdown, then start).")
+            return 0
+    if a.no_test:
+        return 0
+    if domstate(vm) != "running":
+        say(f"{vm} is shut off; start it, then check with `vmssh test {vm}`.")
+        return 0
+    say(f"Checking ssh {host_alias(vm)} (up to {a.wait}s)...")
+    ok, err = wait_for_ssh(vm, a.wait)
+    if ok:
+        say(f"PASS: ssh {host_alias(vm)} works.")
+        return 0
+    say(f"FAIL: ssh {host_alias(vm)} does not work yet: {err}")
+    say("If the guest is still booting or waiting at a disk passphrase, run "
+        f"`vmssh test {vm}` once it is up. If sshd is not running in the guest, "
+        "re-run with --method type --enable-sshd.")
+    return 1
+
+
+def cmd_test(a):
+    check_name(a.vm)
+    if not host_conf_path(a.vm).exists():
+        die(f"{a.vm} is not set up; run `vmssh setup {a.vm}`")
+    ok, err = wait_for_ssh(a.vm, a.wait)
+    say(f"PASS: ssh {host_alias(a.vm)} works." if ok
+        else f"FAIL: ssh {host_alias(a.vm)}: {err}")
+    return 0 if ok else 1
+
+
+def cmd_status(a):
+    names = all_domains()
+    managed = sorted(p.stem for p in STATE_DIR.glob("*.json")) if STATE_DIR.exists() else []
+    say(f"{'VM':<20} {'STATE':<10} {'SSH':<28} {'METHOD':<7} CHECK")
+    for vm in sorted(set(names) | set(managed)):
+        st = load_state(vm)
+        state = domstate(vm) if vm in names else "missing"
+        if not st:
+            say(f"{vm:<20} {state:<10} {'(not set up)':<28}")
+            continue
+        check = "-"
+        if state == "running" and a.check:
+            check = "ok" if ssh_test(vm, 3)[0] else "fail"
+        ep = (f"{host_alias(vm)} vsock" if st.get("transport") == "vsock"
+              else f"{host_alias(vm)} {st['host']}:{st['port']}")
+        say(f"{vm:<20} {state:<10} {ep:<28} {st.get('method', ''):<7} {check}")
+    return 0
+
+
+def cmd_restart(a):
+    check_name(a.vm)
+    if domstate(a.vm) != "running":
+        die(f"{a.vm} is not running")
+    restart(a.vm)
+    log("restart", a.vm)
+    return 0
+
+
+def cmd_forget(a):
+    if not NAME_RE.match(a.vm):
+        die(f"unsupported VM name {a.vm!r}")
+    kh = known_hosts_path(a.vm)
+    if kh.exists():
+        kh.unlink()
+        log("forget-hostkey", a.vm)
+    say(f"Forgot {a.vm}'s host key; the next ssh accepts the new one.")
+    return 0
+
+
+def remove_one(vm, keep_key=False):
+    if not NAME_RE.match(vm):
+        die(f"unsupported VM name {vm!r}")
+    st = load_state(vm)
+    if not st:
+        die(f"{vm} is not managed by vmssh")
+    if st.get("uri", URI) != URI:
+        die(f"{vm} was set up on {st['uri']}; run with VMSSH_URI={st['uri']} "
+            "so its XML changes can be undone")
+    if vm in all_domains():
+        xml = inactive_xml(vm)
+        new = xml
+        if st.get("forward_added"):
+            if st.get("passt_added") and st["forward_added"] not in [
+                    h for h, _g, _a in forwards(parse_xml(xml))]:
+                say(f"warning: forward {st['forward_added']} is no longer in {vm}'s XML, "
+                    "so its NIC's switch to passt is not undone. The pre-change XML "
+                    f"is in {STATE_DIR / 'backups'}.")
+            new = remove_forward(new, st["forward_added"], st.get("passt_added", False),
+                                 st.get("passt_prev_backend"))
+        if st.get("agent_channel_added"):
+            new = remove_agent_channel(new)
+        if st.get("vsock_added"):
+            new = remove_vsock(new)
+        if new != xml:
+            define_xml(vm, new, why="remove: undo vmssh XML changes")
+            say(f"Removed the XML changes vmssh made to {vm} (next cold boot).")
+    for p in (host_conf_path(vm), known_hosts_path(vm)):
+        if p.exists():
+            p.unlink()
+    if not st.get("adopted_key") and not keep_key:
+        for p in (SSH_DIR / vm, SSH_DIR / f"{vm}.pub"):
+            if p.exists():
+                p.unlink()
+    state_path(vm).unlink()
+    log("remove", vm, keep_key=keep_key)
+    say(f"Removed {vm} from vmssh. Its key line stays in the guest's "
+        "~/.ssh/authorized_keys until you delete it there.")
+    if st.get("vsock_units"):
+        say(f"The vsock sshd units stay in the guest too. To drop them, in {vm}: "
+            f"sudo systemctl disable --now {VSOCK_SOCKET} && "
+            f"sudo rm {VSOCK_UNIT_DIR}/vmssh-vsock.socket '{VSOCK_UNIT_DIR}/vmssh-vsock@.service'")
+
+
+def cmd_remove(a):
+    if a.all:
+        failed = []
+        for p in sorted(STATE_DIR.glob("*.json")) if STATE_DIR.exists() else []:
+            try:
+                remove_one(p.stem, a.keep_key)
+            except Exception as e:  # keep going: undo every VM we can
+                print(f"vmssh: {p.stem}: {e}", file=sys.stderr)
+                failed.append(p.stem)
+        if failed:
+            die(f"could not remove: {', '.join(failed)} (their state is kept)")
+        return 0
+    if not a.vm:
+        die("give a VM name or --all")
+    remove_one(a.vm, a.keep_key)
+    return 0
+
+
+def clean_text(text, allow_newlines):
+    if text.endswith("\n"):
+        text = text[:-1]
+    if len(text) > MAX_TYPE:
+        die(f"text is {len(text)} characters; the limit is {MAX_TYPE}")
+    if "\n" in text and not allow_newlines:
+        die("text has newlines, which would run each line as a command; "
+            "pass --allow-newlines if that is what you want")
+    keystrokes(text)  # validates every character
+    return text
+
+
+def cmd_type(a, text=None):
+    check_name(a.vm)
+    if domstate(a.vm) != "running":
+        die(f"{a.vm} is not running")
+    if text is None:
+        text = sys.stdin.read() if a.text == "-" else a.text
+    text = clean_text(text, a.allow_newlines)
+    if a.enter:
+        text += "\n"
+    countdown(f"About to type {len(text)} characters into {a.vm}'s focused "
+              "window (US layout).", a.yes, a.delay)
+    send_text(a.vm, text)
+    log("type", a.vm, chars=len(text))
+    say("Typed.")
+    return 0
+
+
+def cmd_shot(a):
+    check_name(a.vm)
+    if a.file:
+        out = Path(a.file).resolve()
+    else:
+        d = Path(os.environ.get("XDG_RUNTIME_DIR") or STATE_DIR) / "vmssh"
+        d.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(d, 0o700)
+        out = d / f"{a.vm}.png"
+    ppm = out.with_suffix(".ppm")
+    virsh("screenshot", a.vm, str(ppm))
+    conv = shutil.which("magick") or shutil.which("convert")
+    if out.suffix.lower() != ".ppm" and conv:
+        subprocess.run([conv, str(ppm), str(out)], check=True)
+        ppm.unlink()
+    else:
+        out = ppm
+    say(str(out))
+    return 0
+
+
+def cmd_paste(a):
+    r = subprocess.run(["wl-paste", "--no-newline", "--type", "text/plain"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        die(f"wl-paste failed: {r.stderr.strip() or 'clipboard empty?'}")
+    return cmd_type(a, text=r.stdout)
+
+
+def port_arg(v):
+    p = int(v)
+    if not 1 <= p <= 65535:
+        raise argparse.ArgumentTypeError(f"{v} is not a TCP port")
+    return p
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="vmssh", description=__doc__.split("\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("setup", help="make a VM reachable as `ssh vm-<name>`")
+    s.add_argument("vm")
+    s.add_argument("--user", help="guest user (default: your user name)")
+    s.add_argument("--method", default="auto",
+                   choices=["auto", "disk", "agent", "type", "adopt"],
+                   help="how the key gets in (auto: disk if shut off, agent if "
+                        "it answers; adopt: key is already in the guest)")
+    s.add_argument("--key", help="use this existing private key instead of "
+                                 "generating one (required for adopt)")
+    s.add_argument("--port", type=port_arg, help="host port for the forward (default: first free from 2222)")
+    s.add_argument("--guest-port", type=port_arg, default=22)
+    s.add_argument("--host", help="reach the guest at this address directly, no port forward")
+    s.add_argument("--transport", default="port", choices=["port", "vsock"],
+                   help="port: passt port forward (default). vsock: libvirt's ssh "
+                        "proxy over a vsock device; no forward or firewall rule. "
+                        "Installs a socket-activated sshd on vsock in the guest "
+                        "(needs systemd and /usr/sbin/sshd there)")
+    s.add_argument("--passt", action="store_true",
+                   help="allow switching a SLIRP user-mode NIC to passt so it can forward")
+    s.add_argument("--add-agent-channel", action="store_true",
+                   help="also add a qemu-guest-agent channel (next cold boot)")
+    s.add_argument("--legacy-rsa", action="store_true",
+                   help="RSA key and old algorithms, for ancient sshd (Metasploitable 2)")
+    s.add_argument("--enable-sshd", action="store_true",
+                   help="type method: also enable sshd with sudo, and open the port if ufw is active")
+    s.add_argument("--restart", action="store_true",
+                   help="cold-restart a running VM so a network change takes effect")
+    s.add_argument("--yes", action="store_true", help="type without the countdown")
+    s.add_argument("--no-test", action="store_true")
+    s.add_argument("--wait", type=int, default=30, help="seconds to wait for ssh (default 30)")
+    s.set_defaults(func=cmd_setup)
+
+    t = sub.add_parser("test", help="check `ssh vm-<name>` works")
+    t.add_argument("vm")
+    t.add_argument("--wait", type=int, default=0)
+    t.set_defaults(func=cmd_test)
+
+    st = sub.add_parser("status", help="list VMs and their vmssh setup")
+    st.add_argument("--check", action="store_true", help="try ssh on running VMs")
+    st.set_defaults(func=cmd_status)
+
+    rs = sub.add_parser("restart", help="graceful shutdown, then start (applies XML changes)")
+    rs.add_argument("vm")
+    rs.set_defaults(func=cmd_restart)
+
+    f = sub.add_parser("forget-hostkey", help="drop a VM's saved host key (after a reset)")
+    f.add_argument("vm")
+    f.set_defaults(func=cmd_forget)
+
+    sh = sub.add_parser("shot", help="save a screenshot of the VM's screen (check focus before typing)")
+    sh.add_argument("vm")
+    sh.add_argument("file", nargs="?", help="output path (default $XDG_RUNTIME_DIR/vmssh/<vm>.png)")
+    sh.set_defaults(func=cmd_shot)
+
+    r = sub.add_parser("remove", help="undo setup for a VM")
+    r.add_argument("vm", nargs="?")
+    r.add_argument("--all", action="store_true")
+    r.add_argument("--keep-key", action="store_true")
+    r.set_defaults(func=cmd_remove)
+
+    for name, fn, hlp in (("type", cmd_type, "type text into a VM"),
+                          ("paste", cmd_paste, "type your clipboard into a VM")):
+        c = sub.add_parser(name, help=hlp)
+        c.add_argument("vm")
+        if name == "type":
+            c.add_argument("text", help="text to type, or - for stdin")
+        c.add_argument("--enter", action="store_true", help="press Enter afterwards")
+        c.add_argument("--allow-newlines", action="store_true")
+        c.add_argument("--yes", action="store_true", help="skip the countdown")
+        c.add_argument("--delay", type=int, default=3, help="countdown seconds (default 3)")
+        c.set_defaults(func=fn)
+    return p
+
+
+def main(argv=None):
+    a = build_parser().parse_args(argv)
+    if not shutil.which("virsh"):
+        print("vmssh: virsh not found (install libvirt)", file=sys.stderr)
+        return 2
+    try:
+        return a.func(a) or 0
+    except VmsshError as e:
+        print(f"vmssh: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nvmssh: cancelled", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
