@@ -16,6 +16,20 @@ vmssh paste <vm>                  # type the host clipboard into the VM's focuse
 
 A fresh VM needs sshd enabled, a key in `authorized_keys`, a port forward, and an ssh config entry before you (or a coding agent) can work in it. When the host and guest share no clipboard, getting the public key in means retyping it or serving it over HTTP. vmssh does all of that, and it never needs a copy/paste bridge.
 
+## When you don't need vmssh
+
+Use the standard tools when they fit. They are better known, and coding agents already know how to use them.
+
+- **A new VM from a cloud image:** let cloud-init put the key in at first boot, and libvirt can do this directly:
+  ```
+  virt-install ... --cloud-init clouduser-ssh-key="$HOME/.ssh/id_ed25519.pub"
+  ```
+  Terraform/OpenTofu (with a libvirt provider) and Incus profiles can do the same for many VMs.
+- **Starting fresh:** [Incus](https://linuxcontainers.org/incus/) gives you `incus exec` and `incus file push` into its VMs and containers without SSH. A guest installed from an ISO still needs the Incus agent installed inside it first.
+- **Many hosts:** an SSH certificate authority (see [Security model](#security-model)).
+
+vmssh is for the VMs those tools don't reach: ones that already exist, or were installed from an installer ISO (desktop guests, encrypted disks, no cloud-init, no guest agent), on plain libvirt. `vmssh paste`, which types your clipboard into a guest, is useful whichever way the VM was made.
+
 ## How the key gets in
 
 `vmssh setup` picks a method (`--method auto`), or you choose one:
@@ -32,6 +46,16 @@ A fresh VM needs sshd enabled, a key in `authorized_keys`, a port forward, and a
 Before typing, run `vmssh shot <vm>` and look at the screen. Keys go to whatever has focus in the guest, and an empty desktop or a screensaver swallows them.
 
 The public key is checked to be a single OpenSSH key line. A comment with anything outside `[A-Za-z0-9@._+:=-]` is replaced with `vmssh`, so the typed command never contains text from the key file that the shell would interpret.
+
+## Security model
+
+vmssh is for a handful of VMs on your own machine. What it does and does not protect:
+
+- **Only a public key goes into the guest.** Nothing secret is typed, copied or sent there. Typed commands are built only from a validated key line (see above), and the audit log records how many characters were typed, never the text.
+- **Private keys have no passphrase.** Each VM gets its own ed25519 key in `~/.ssh/vmssh/` (directory 700, files 600), so any process running as your user can read it. To use a passphrase-protected key, or one held in `ssh-agent`, pass `--key ~/.ssh/<key>` (it works with every method). An option to passphrase-protect generated keys is [#9](https://github.com/TaylorBurke/vmssh/issues/9).
+- **Host keys are trusted on first use.** Each Host entry sets `StrictHostKeyChecking accept-new` with a per-VM known_hosts file: the first connection is not verified, and a changed key is refused after that. Pinning the host key during setup is [#8](https://github.com/TaylorBurke/vmssh/issues/8).
+- **What can reach the guest:** a port forward that vmssh adds listens on 127.0.0.1 only (an existing forward it reuses keeps its own address), and vsock has no network path. With `--host` on a bridge, anything that can reach that address can reach the guest's sshd, so the guest's own sshd settings decide who gets in. vmssh does not edit the guest's `sshd_config` (the vsock units run the stock sshd).
+- **Why not SSH certificates?** A user or host CA is the better tool for a fleet. Each guest still has to be told to trust the CA, which is the same first step vmssh automates: a fresh VM, often with no shared clipboard and an encrypted disk. Installing a CA instead of a key line is [#10](https://github.com/TaylorBurke/vmssh/issues/10).
 
 ## Networking
 
